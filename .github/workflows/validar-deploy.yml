@@ -1,0 +1,85 @@
+# Required check of every manifests repository (D08, D28, D29). Validates the rendered manifests and
+# verifies that every image is a release image by digest, signed by the application signing profile and
+# with a signed SBOM attestation. The same rules are enforced again in the cluster by Kyverno.
+name: validar-deploy
+
+on:
+  workflow_call: {}
+
+permissions: {}
+
+env:
+  # Platform map (D19), rendered from platform-config/apps-map.yaml: application and role model of each
+  # manifests repository. A manifests repository may only reference the release image of its own application.
+  MANIFESTS_MAP: '{"__ORG__/lab-minha-app-manifests-dev":{"app":"minha-app","role_model":"__ROLE_MODEL__"},"__ORG__/lab-minha-app-manifests-prod":{"app":"minha-app","role_model":"__ROLE_MODEL__"},"__ORG__/lab-outra-app-manifests-dev":{"app":"outra-app","role_model":"__ROLE_MODEL__"}}'
+  REGISTRY: __ARTIFACTS_ACCOUNT__.dkr.ecr.sa-east-1.amazonaws.com
+  ARTIFACTS_ACCOUNT: "__ARTIFACTS_ACCOUNT__"
+  SIGNING_PROFILE_ARN: __SIGNING_PROFILE_ARN__
+  AWS_REGION: sa-east-1
+  AWS_STS_REGIONAL_ENDPOINTS: regional
+
+jobs:
+  validar-deploy:
+    runs-on: manifests-check
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Manifest rules
+        env:
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          APP=$(jq -r --arg r "$REPO" '.[$r].app // empty' <<<"$MANIFESTS_MAP"); [ -n "$APP" ] || { echo "::error::not in the platform map"; exit 1; }
+          echo "APP=$APP" >> "$GITHUB_ENV"
+          ALLOWED='Deployment Service ServiceAccount Job ConfigMap'
+          for f in $(yq -r '.resources[]' kustomization.yaml); do
+            for kind in $(yq -N -r 'select(.kind != null) | .kind' "$f"); do
+              grep -qw -- "$kind" <<<"$ALLOWED" || { echo "::error::$f: kind $kind is not allowed in an application repository"; exit 1; }
+            done
+            if yq -N -r 'select(.metadata.namespace != null) | .metadata.namespace' "$f" | grep -qvx -- "$APP"; then
+              echo "::error::$f: only the namespace of the application"; exit 1
+            fi
+          done
+          yq -r '.images[] | .newName + "@" + .digest' kustomization.yaml > "$RUNNER_TEMP/images.txt"
+          while read -r img; do
+            [[ "$img" =~ ^$REGISTRY/release/$APP@sha256:[0-9a-f]{64}$ ]] || { echo "::error::$img is not the release image of $APP by digest"; exit 1; }
+          done < "$RUNNER_TEMP/images.txt"
+      - name: Verify signature and SBOM attestation
+        env:
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          MODEL=$(jq -r --arg r "$REPO" '.[$r].role_model // empty' <<<"$MANIFESTS_MAP")
+          case "$MODEL" in
+            shared) ROLE=gha-ecr-read ;;
+            per_app) ROLE="gha-ecr-read-$APP" ;;
+            *) echo "::error::unknown role model in the platform map"; exit 1 ;;
+          esac
+          TOKEN=$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" | jq -r .value)
+          echo "::add-mask::$TOKEN"
+          CREDS=$(aws sts assume-role-with-web-identity --role-arn "arn:aws:iam::$ARTIFACTS_ACCOUNT:role/$ROLE" \
+            --role-session-name "gh-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" --web-identity-token "$TOKEN" --query Credentials --output json)
+          for k in AccessKeyId SecretAccessKey SessionToken; do echo "::add-mask::$(jq -r .$k <<<"$CREDS")"; done
+          export AWS_ACCESS_KEY_ID=$(jq -r .AccessKeyId <<<"$CREDS") AWS_SECRET_ACCESS_KEY=$(jq -r .SecretAccessKey <<<"$CREDS") AWS_SESSION_TOKEN=$(jq -r .SessionToken <<<"$CREDS")
+          PASS=$(aws ecr get-login-password); echo "::add-mask::$PASS"
+          export XDG_CONFIG_HOME="$RUNNER_TEMP/xdg" NOTATION_USERNAME=AWS NOTATION_PASSWORD="$PASS"
+          PLUGDIR="$XDG_CONFIG_HOME/notation/plugins/com.amazonaws.signer.notation.plugin"
+          mkdir -p "$PLUGDIR" && cp /opt/tools/notation-plugin/notation-com.amazonaws.signer.notation.plugin "$PLUGDIR/"
+          notation cert add --type signingAuthority --store aws-signer-ts /opt/tools/aws-signer-notation-root.crt > /dev/null
+          # Only this signing profile is trusted (the AWS Signer root alone would accept any AWS customer).
+          # Revocation is logged, not enforced: the Signer revocation endpoint has no VPC endpoint.
+          jq -n --arg p "$SIGNING_PROFILE_ARN" '{version:"1.0",trustPolicies:[{name:"release",registryScopes:["*"],
+            signatureVerification:{level:"strict",override:{revocation:"log"}},trustStores:["signingAuthority:aws-signer-ts"],
+            trustedIdentities:[$p]}]}' > "$XDG_CONFIG_HOME/notation/trustpolicy.json"
+          oras login "$REGISTRY" -u AWS --password-stdin <<<"$PASS" > /dev/null
+          while read -r img; do
+            notation verify "$img" > /dev/null || { echo "::error::$img: signature not trusted"; exit 1; }
+            SBOM=$(oras discover --artifact-type application/vnd.cyclonedx+json --format json "$img" | jq -r '(.referrers // .manifests)[0].digest // empty')
+            [ -n "$SBOM" ] || { echo "::error::$img: no SBOM attestation"; exit 1; }
+            notation verify "${img%@*}@$SBOM" > /dev/null || { echo "::error::$img: SBOM attestation not signed by the profile"; exit 1; }
+            echo "- \`$img\`: signature and SBOM attestation verified" >> "$GITHUB_STEP_SUMMARY"
+          done < "$RUNNER_TEMP/images.txt"

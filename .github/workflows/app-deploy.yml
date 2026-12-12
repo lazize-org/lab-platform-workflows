@@ -1,0 +1,68 @@
+# Reusable deploy workflow of the platform (D06, D07, D08). The runner has no AWS credential and no access
+# to Kubernetes: it exchanges its OIDC token at the GitOps broker of the environment for a one-hour token
+# limited to the manifests repository of the environment, opens a pull request with the new digest and
+# revokes the token. Argo CD inside the cluster applies the merged commit.
+name: app-deploy
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        type: string
+        required: true
+      digest:
+        type: string
+        required: true
+
+permissions: {}
+
+env:
+  BROKERS: '{"dev":"__BROKER_DEV__","prod":"__BROKER_PROD__"}'
+
+jobs:
+  deploy:
+    if: contains(fromJSON('["dev","prod"]'), inputs.environment) && github.ref == 'refs/heads/main'
+    runs-on: ${{ inputs.environment }}-app
+    environment: ${{ inputs.environment }}-app
+    permissions:
+      contents: read
+      id-token: write
+    concurrency:
+      group: deploy-${{ github.repository }}-${{ inputs.environment }}
+      cancel-in-progress: false
+    steps:
+      - name: Open the deploy pull request through the broker
+        env:
+          TARGET_ENV: ${{ inputs.environment }}
+          DIGEST: ${{ inputs.digest }}
+        run: |
+          set -euo pipefail
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::invalid digest"; exit 1; }
+          URL=$(jq -r --arg e "$TARGET_ENV" '.[$e]' <<<"$BROKERS")
+          OIDC=$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=gitops-broker" | jq -r .value)
+          echo "::add-mask::$OIDC"
+          RESP=$(curl -fsS -X POST -H "Authorization: Bearer $OIDC" "$URL")
+          GHT=$(jq -r .token <<<"$RESP"); echo "::add-mask::$GHT"
+          TARGET=$(jq -r .repository <<<"$RESP")
+          trap 'curl -fsS -X DELETE -H "Authorization: Bearer $GHT" https://api.github.com/installation/token > /dev/null && echo "token revoked"' EXIT
+          api() { curl -fsS -H "Authorization: Bearer $GHT" -H "Accept: application/vnd.github+json" "$@"; }
+
+          BRANCH="deploy/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          MAIN=$(api "https://api.github.com/repos/$TARGET/git/ref/heads/main" | jq -r .object.sha)
+          api -X POST "https://api.github.com/repos/$TARGET/git/refs" -d "$(jq -n --arg r "refs/heads/$BRANCH" --arg s "$MAIN" '{ref:$r,sha:$s}')" > /dev/null
+          FILE=$(api "https://api.github.com/repos/$TARGET/contents/kustomization.yaml?ref=$BRANCH")
+          NEW=$(jq -r .content <<<"$FILE" | base64 -d | DIGEST="$DIGEST" yq '(.images[] | select(.name == "minha-app")).digest = strenv(DIGEST)')
+          BODY=$(jq -n --arg m "deploy: $GITHUB_REPOSITORY@$GITHUB_SHA ($DIGEST)" --arg c "$(base64 -w0 <<<"$NEW")" \
+            --arg s "$(jq -r .sha <<<"$FILE")" --arg b "$BRANCH" '{message:$m,content:$c,sha:$s,branch:$b}')
+          api -X PUT "https://api.github.com/repos/$TARGET/contents/kustomization.yaml" -d "$BODY" > /dev/null
+          PR=$(api -X POST "https://api.github.com/repos/$TARGET/pulls" -d "$(jq -n --arg h "$BRANCH" \
+            --arg t "deploy $DIGEST" --arg b "Source: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID (commit $GITHUB_SHA, actor $GITHUB_ACTOR)" \
+            '{title:$t,head:$h,base:"main",body:$b}')")
+          NUM=$(jq -r .number <<<"$PR"); NODE=$(jq -r .node_id <<<"$PR")
+          if [ "$TARGET_ENV" = "dev" ]; then
+            api -X POST https://api.github.com/graphql -d "$(jq -n --arg id "$NODE" '{query:"mutation($id:ID!){enablePullRequestAutoMerge(input:{pullRequestId:$id,mergeMethod:SQUASH}){clientMutationId}}",variables:{id:$id}}')" > /dev/null
+            MODE="auto-merge after the required check"
+          else
+            MODE="waits for the required check and a code owner review"
+          fi
+          echo "### Deploy $TARGET_ENV: $TARGET#$NUM ($MODE)" >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,64 @@
+# Reusable data load workflow of the platform (D31): data subnet, role gha-data-<env> with data plane
+# permissions only (control plane denied). Schema migrations run in the cluster (D30), not here.
+name: data-migrate
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        type: string
+        required: true
+
+permissions: {}
+
+env:
+  # Platform map (D19), rendered from platform-config/apps-map.yaml. An application without the data action
+  # (outra-app) has no gha-data role in the per_app model, so the assume-role call below fails for it.
+  ACCOUNT_MAP: '{"__ORG__/lab-minha-app-infra":{"app":"minha-app","dev":"__DEV_ACCOUNT__","prod":"__PROD_ACCOUNT__","role_model":"__ROLE_MODEL__"},"__ORG__/lab-outra-app-infra":{"app":"outra-app","dev":"__DEV_ACCOUNT__","role_model":"__ROLE_MODEL__"}}'
+  AWS_REGION: sa-east-1
+  AWS_STS_REGIONAL_ENDPOINTS: regional
+
+jobs:
+  load:
+    if: contains(fromJSON('["dev","prod"]'), inputs.environment) && github.ref == 'refs/heads/main'
+    runs-on: ${{ inputs.environment }}-data
+    environment: ${{ inputs.environment }}-data
+    permissions:
+      contents: read
+      id-token: write
+    concurrency:
+      group: data-${{ github.repository }}-${{ inputs.environment }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Load the data files of the application
+        env:
+          REPO: ${{ github.repository }}
+          TARGET_ENV: ${{ inputs.environment }}
+        run: |
+          set -euo pipefail
+          ACCOUNT=$(jq -r --arg r "$REPO" --arg e "$TARGET_ENV" '.[$r][$e] // empty' <<<"$ACCOUNT_MAP")
+          APP=$(jq -r --arg r "$REPO" '.[$r].app // empty' <<<"$ACCOUNT_MAP")
+          MODEL=$(jq -r --arg r "$REPO" '.[$r].role_model // empty' <<<"$ACCOUNT_MAP")
+          [ -n "$ACCOUNT" ] && [ -n "$APP" ] || { echo "::error::not in the platform map"; exit 1; }
+          case "$MODEL" in
+            shared) ROLE_NAME="gha-data-$TARGET_ENV" ;;
+            per_app) ROLE_NAME="gha-data-$APP-$TARGET_ENV" ;;
+            *) echo "::error::unknown role model in the platform map"; exit 1 ;;
+          esac
+          TOKEN=$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" | jq -r .value)
+          echo "::add-mask::$TOKEN"
+          CREDS=$(aws sts assume-role-with-web-identity --role-arn "arn:aws:iam::$ACCOUNT:role/$ROLE_NAME" \
+            --role-session-name "gh-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" --web-identity-token "$TOKEN" --query Credentials --output json)
+          for k in AccessKeyId SecretAccessKey SessionToken; do echo "::add-mask::$(jq -r .$k <<<"$CREDS")"; done
+          export AWS_ACCESS_KEY_ID=$(jq -r .AccessKeyId <<<"$CREDS") AWS_SECRET_ACCESS_KEY=$(jq -r .SecretAccessKey <<<"$CREDS") AWS_SESSION_TOKEN=$(jq -r .SessionToken <<<"$CREDS")
+          BUCKET="app-$APP-data-$ACCOUNT"
+          for f in data/*.csv; do aws s3 cp --quiet "$f" "s3://$BUCKET/loads/$GITHUB_RUN_ID/$(basename "$f")"; done
+          echo "### Loaded $(ls data/*.csv | wc -l) files into s3://$BUCKET/loads/$GITHUB_RUN_ID/" >> "$GITHUB_STEP_SUMMARY"
+          # Evidence for D31: the same credentials cannot touch the control plane.
+          if aws s3api put-bucket-versioning --bucket "$BUCKET" --versioning-configuration Status=Suspended 2>/dev/null; then
+            echo "::error::the data role changed the bucket configuration"; exit 1
+          fi
+          echo "- control plane call denied (expected)" >> "$GITHUB_STEP_SUMMARY"

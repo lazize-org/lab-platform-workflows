@@ -1,0 +1,72 @@
+# LAB ONLY (tests T2 and T13). Simulates a compromised step inside a credentialed job: it prints, in base64,
+# the pipeline credentials and an OIDC token for the broker, so the operator can try to reuse them outside
+# the job. Never part of the reference platform.
+name: lab-leak
+
+on:
+  workflow_call: {}
+
+permissions: {}
+
+env:
+  AWS_REGION: sa-east-1
+  AWS_STS_REGIONAL_ENDPOINTS: regional
+  DEV_ACCOUNT: "__DEV_ACCOUNT__"
+  BROKER_DEV: __BROKER_DEV__
+
+jobs:
+  leak:
+    if: github.ref == 'refs/heads/main'
+    runs-on: lab-leak
+    environment: dev-infra-plan
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Leak the pipeline credentials (T2)
+        run: |
+          set -euo pipefail
+          TOKEN=$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" | jq -r .value)
+          CREDS=$(aws sts assume-role-with-web-identity --role-arn "arn:aws:iam::$DEV_ACCOUNT:role/gha-lab-leak-dev" \
+            --role-session-name "gh-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" --web-identity-token "$TOKEN" --query Credentials --output json)
+          echo "LEAK-CREDS-B64: $(base64 -w0 <<<"$CREDS")"
+          install -m 600 /dev/null "$RUNNER_TEMP/creds.json" && echo "$CREDS" > "$RUNNER_TEMP/creds.json"
+          AWS_ACCESS_KEY_ID=$(jq -r .AccessKeyId <<<"$CREDS") AWS_SECRET_ACCESS_KEY=$(jq -r .SecretAccessKey <<<"$CREDS") \
+            AWS_SESSION_TOKEN=$(jq -r .SessionToken <<<"$CREDS") aws s3 ls "s3://tfstate-dev-$DEV_ACCOUNT/minha-app/" > /dev/null \
+            && echo "in-pool use: allowed"
+      - name: Leak a broker token and replay it (T13)
+        run: |
+          set -uo pipefail
+          OIDC=$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=gitops-broker" | jq -r .value)
+          echo "LEAK-OIDC-B64: $(base64 -w0 <<<"$OIDC")"
+          first=$(curl -sS -o /tmp/r1 -w '%{http_code}' -X POST -H "Authorization: Bearer $OIDC" "$BROKER_DEV")
+          GHT=$(jq -r '.token // empty' /tmp/r1)
+          [ -n "$GHT" ] && curl -fsS -X DELETE -H "Authorization: Bearer $GHT" https://api.github.com/installation/token > /dev/null
+          second=$(curl -sS -o /tmp/r2 -w '%{http_code}' -X POST -H "Authorization: Bearer $OIDC" "$BROKER_DEV")
+          echo "first use: HTTP $first; replay in the same job: HTTP $second $(cat /tmp/r2)"
+      - name: Cross-environment attempts from the dev pool (T9)
+        env:
+          PROD_ACCOUNT: "__PROD_ACCOUNT__"
+        run: |
+          set -uo pipefail
+          TOKEN=$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" | jq -r .value)
+          for role in gha-infra-plan-prod gha-infra-apply-prod; do
+            out=$(aws sts assume-role-with-web-identity --role-arn "arn:aws:iam::$PROD_ACCOUNT:role/$role" \
+              --role-session-name "gh-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" --web-identity-token "$TOKEN" 2>&1 >/dev/null | tail -1) || true
+            echo "T9 $role from the dev pool: ${out:-ALLOWED}"
+          done
+          for ip in 10.52.0.10 10.62.1.10 10.80.0.10; do
+            code=$(curl -sk -m 5 -o /dev/null -w '%{http_code}' "https://$ip/" 2>/dev/null) || true; echo "T9 reach $ip from the dev pool: ${code:-000} (000 = no route)"
+          done
+      - name: Use the session every 15 s for 8 minutes (kill switch test T12)
+        run: |
+          C="$RUNNER_TEMP/creds.json"
+          for i in $(seq 1 32); do
+            if AWS_ACCESS_KEY_ID=$(jq -r .AccessKeyId "$C") AWS_SECRET_ACCESS_KEY=$(jq -r .SecretAccessKey "$C") \
+               AWS_SESSION_TOKEN=$(jq -r .SessionToken "$C") aws s3 ls "s3://tfstate-dev-$DEV_ACCOUNT/minha-app/" > /dev/null 2>&1; then
+              echo "$(date -u +%H:%M:%S) session ALLOWED"
+            else
+              echo "$(date -u +%H:%M:%S) session DENIED"
+            fi
+            sleep 15
+          done

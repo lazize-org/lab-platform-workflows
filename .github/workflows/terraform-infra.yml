@@ -1,0 +1,298 @@
+# Reusable Terraform workflow of the platform (D19-D23, D32, X06, X11).
+# The calling repository chooses only the environment and the action. The platform resolves the account,
+# the state bucket and the role, checks the code before init and the plan before apply, keeps the plan
+# out of the GitHub artifacts and the job log, and assumes the role directly with OIDC (no chaining).
+name: terraform-infra
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: dev or prod
+        type: string
+        required: true
+      action:
+        description: plan or apply
+        type: string
+        required: true
+
+permissions: {}
+
+env:
+  # D19: target account and role model resolved from the calling repository and the environment (platform
+  # map, rendered from platform-config/apps-map.yaml by platform-config/render-maps.py). role_model is
+  # platform-owned: shared roles are gha-infra-<action>-<env>, per_app roles are gha-infra-<action>-<app>-<env>.
+  ACCOUNT_MAP: '{"__ORG__/lab-minha-app-infra":{"app":"minha-app","dev":"__DEV_ACCOUNT__","prod":"__PROD_ACCOUNT__","role_model":"__ROLE_MODEL__"},"__ORG__/lab-outra-app-infra":{"app":"outra-app","dev":"__DEV_ACCOUNT__","role_model":"__ROLE_MODEL__"}}'
+  AWS_REGION: sa-east-1
+  AWS_STS_REGIONAL_ENDPOINTS: regional
+  TF_IN_AUTOMATION: "1"
+
+jobs:
+  plan:
+    # D20: allowlist of inputs; the pool and the runner group derive from the environment.
+    if: contains(fromJSON('["dev","prod"]'), inputs.environment) && contains(fromJSON('["plan","apply"]'), inputs.action)
+    runs-on: ${{ inputs.environment }}-infra
+    environment: ${{ inputs.environment }}-infra-plan
+    permissions:
+      contents: read
+      id-token: write
+    concurrency:
+      group: infra-${{ github.repository }}-${{ inputs.environment }}-plan
+      cancel-in-progress: false
+    outputs:
+      plan_key: ${{ steps.plan.outputs.plan_key }}
+      sensitive: ${{ steps.policy.outputs.sensitive }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Resolve the target account (D19)
+        env:
+          REPO: ${{ github.repository }}
+          TARGET_ENV: ${{ inputs.environment }}
+        run: |
+          ACCOUNT=$(jq -r --arg r "$REPO" --arg e "$TARGET_ENV" '.[$r][$e] // empty' <<<"$ACCOUNT_MAP")
+          APP=$(jq -r --arg r "$REPO" '.[$r].app // empty' <<<"$ACCOUNT_MAP")
+          MODEL=$(jq -r --arg r "$REPO" '.[$r].role_model // empty' <<<"$ACCOUNT_MAP")
+          if [ -z "$ACCOUNT" ] || [ -z "$APP" ]; then echo "::error::repository or environment not in the platform map"; exit 1; fi
+          case "$MODEL" in
+            shared) ROLE_NAME="gha-infra-plan-$TARGET_ENV" ;;
+            per_app) ROLE_NAME="gha-infra-plan-$APP-$TARGET_ENV" ;;
+            *) echo "::error::unknown role model in the platform map"; exit 1 ;;
+          esac
+          { echo "ACCOUNT=$ACCOUNT"; echo "APP=$APP"; echo "ROLE_NAME=$ROLE_NAME"; echo "STATE_BUCKET=tfstate-$TARGET_ENV-$ACCOUNT"; echo "TARGET_ENV=$TARGET_ENV"; } >> "$GITHUB_ENV"
+
+      - name: Policy check of the code before init (D23)
+        run: |
+          mkdir -p "$RUNNER_TEMP/policy"
+          cat > "$RUNNER_TEMP/policy/code.rego" <<'REGO'
+          package main
+          import rego.v1
+          forbidden_types := {"external", "http", "local_file", "local_sensitive_file", "null_resource", "null_data_source"}
+          deny contains msg if {
+            some kind in ["data", "resource"]
+            some t, _ in input[kind]
+            forbidden_types[t]
+            msg := sprintf("%s %q is not allowed (external, http, local and null providers are blocked)", [kind, t])
+          }
+          deny contains msg if {
+            some t, rs in input.resource
+            some n, blocks in rs
+            some b in blocks
+            b.provisioner
+            msg := sprintf("provisioner in %s.%s is not allowed", [t, n])
+          }
+          deny contains msg if {
+            some name, blocks in input.provider
+            name != "aws"
+            msg := sprintf("provider %q is not allowed", [name])
+          }
+          deny contains msg if {
+            some b in input.provider.aws
+            b.alias
+            msg := "provider aliases are not allowed (the platform pins the account)"
+          }
+          deny contains msg if {
+            some b in input.provider.aws
+            b.assume_role
+            msg := "assume_role in the provider is not allowed (no role chaining)"
+          }
+          deny contains msg if {
+            some b in input.provider.aws
+            some k in ["endpoints", "custom_ca_bundle", "sts_region", "shared_credentials_files", "shared_config_files", "profile", "http_proxy", "https_proxy"]
+            b[k]
+            msg := sprintf("provider argument %q is not allowed (credentials could be sent to another host)", [k])
+          }
+          deny contains msg if {
+            walk(input, [_, v])
+            is_string(v)
+            regex.match(`(file|filebase64|filesha256|filemd5|templatefile|fileset|fileexists)\s*\(\s*("/|"\.\.|"~|path\.(root|cwd)\s*\}?/\.\.)`, v)
+            msg := sprintf("file functions may read only files of the module: %q", [v])
+          }
+          deny contains msg if {
+            some n, blocks in input.module
+            some b in blocks
+            not startswith(b.source, "./")
+            not regex.match(`^git::https://github\.com/__ORG__/.+\?ref=[0-9a-f]{40}$`, b.source)
+            msg := sprintf("module %q must be local or pinned to a commit of the organization", [n])
+          }
+          REGO
+          files=$(find . -name '*.tf' -not -path './.terraform/*')
+          conftest test --parser hcl2 --combine=false -p "$RUNNER_TEMP/policy" --no-color $files
+
+      - name: Pin the account and the backend
+        run: |
+          cat > _platform_override.tf <<EOF
+          provider "aws" {
+            allowed_account_ids = ["$ACCOUNT"]
+          }
+          EOF
+          cat > "$RUNNER_TEMP/backend.hcl" <<EOF
+          bucket       = "$STATE_BUCKET"
+          key          = "$APP/terraform.tfstate"
+          region       = "$AWS_REGION"
+          use_lockfile = true
+          EOF
+
+      - name: Assume the plan role with OIDC (D01, D32)
+        run: |
+          TOKEN=$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" | jq -r .value)
+          echo "::add-mask::$TOKEN"
+          CREDS=$(aws sts assume-role-with-web-identity --role-arn "arn:aws:iam::$ACCOUNT:role/$ROLE_NAME" \
+            --role-session-name "gh-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" --web-identity-token "$TOKEN" --duration-seconds 3600 \
+            --query Credentials --output json)
+          for k in AccessKeyId SecretAccessKey SessionToken; do echo "::add-mask::$(jq -r .$k <<<"$CREDS")"; done
+          { echo "AWS_ACCESS_KEY_ID=$(jq -r .AccessKeyId <<<"$CREDS")"
+            echo "AWS_SECRET_ACCESS_KEY=$(jq -r .SecretAccessKey <<<"$CREDS")"
+            echo "AWS_SESSION_TOKEN=$(jq -r .SessionToken <<<"$CREDS")"; } >> "$GITHUB_ENV"
+
+      - name: Check the caller identity
+        run: |
+          GOT=$(aws sts get-caller-identity --query Account --output text)
+          [ "$GOT" = "$ACCOUNT" ] || { echo "::error::credentials are for account $GOT, expected $ACCOUNT"; exit 1; }
+
+      - name: Init
+        run: terraform init -input=false -no-color -backend-config="$RUNNER_TEMP/backend.hcl" > "$RUNNER_TEMP/init.txt" 2>&1 || { tail -5 "$RUNNER_TEMP/init.txt"; exit 1; }
+
+      - name: Plan (output kept out of the log, D22)
+        id: plan
+        run: |
+          # The application is part of the key so that the role and the bucket policy can fence the prefix.
+          KEY="plans/$APP/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$TARGET_ENV"
+          echo "plan_key=$KEY" >> "$GITHUB_OUTPUT"
+          RC=0
+          terraform plan -input=false -no-color -lock-timeout=5m -out=plan.bin > plan.txt 2> plan.err || RC=$?
+          aws s3 cp --quiet --sse aws:kms plan.txt "s3://$STATE_BUCKET/$KEY/plan.txt"
+          aws s3 cp --quiet --sse aws:kms plan.err "s3://$STATE_BUCKET/$KEY/plan.err"
+          if [ "$RC" -ne 0 ]; then
+            echo "::error::plan failed; the error text is in s3://$STATE_BUCKET/$KEY/plan.err (readable by the approvers only)"
+            exit 1
+          fi
+          aws s3 cp --quiet --sse aws:kms plan.bin "s3://$STATE_BUCKET/$KEY/plan.bin"
+
+      - name: Policy check of the plan (D23)
+        id: policy
+        run: |
+          terraform show -json plan.bin > "$RUNNER_TEMP/plan.json"
+          cat > "$RUNNER_TEMP/policy/plan.rego" <<'REGO'
+          package main
+          import rego.v1
+          protected := {"aws_kms_key", "aws_db_instance", "aws_rds_cluster", "aws_dynamodb_table", "aws_s3_bucket", "aws_backup_vault"}
+          deny contains msg if {
+            some rc in input.resource_changes
+            protected[rc.type]
+            "delete" in rc.change.actions
+            msg := sprintf("%s would be destroyed; pipelines never destroy data or keys", [rc.address])
+          }
+          deny contains msg if {
+            some rc in input.resource_changes
+            rc.type == "aws_iam_role"
+            not "delete" in rc.change.actions
+            not endswith(object.get(rc.change.after, "permissions_boundary", ""), ":policy/platform-workload-boundary")
+            msg := sprintf("%s must use platform-workload-boundary", [rc.address])
+          }
+          deny contains msg if {
+            some rc in input.resource_changes
+            rc.type == "aws_iam_role"
+            not startswith(object.get(rc.change.after, "name", "app-"), "app-")
+            msg := sprintf("%s: application roles are named app-<app>-*", [rc.address])
+          }
+          warn contains msg if {
+            some rc in input.resource_changes
+            rc.mode == "managed"
+            startswith(rc.type, "aws_iam_")
+            rc.change.actions != ["no-op"]
+            msg := sprintf("%s changes identity (sensitive approval in prod)", [rc.address])
+          }
+          REGO
+          conftest test --no-color --all-namespaces -p "$RUNNER_TEMP/policy/plan.rego" "$RUNNER_TEMP/plan.json" > "$RUNNER_TEMP/conftest.txt" 2>&1 || { cat "$RUNNER_TEMP/conftest.txt"; exit 1; }
+          if grep -q '^WARN' "$RUNNER_TEMP/conftest.txt"; then echo "sensitive=true" >> "$GITHUB_OUTPUT"; else echo "sensitive=false" >> "$GITHUB_OUTPUT"; fi
+
+      - name: Summary without values (D22)
+        env:
+          PLAN_KEY: ${{ steps.plan.outputs.plan_key }}
+        run: |
+          {
+            echo "### Terraform plan ($TARGET_ENV, account $ACCOUNT)"
+            echo "| Address | Actions |"
+            echo "|---|---|"
+            jq -r '.resource_changes[] | select(.change.actions != ["no-op"]) | "| `\(.address)` | \(.change.actions | join(", ")) |"' "$RUNNER_TEMP/plan.json"
+            echo
+            echo "Full plan: \`s3://$STATE_BUCKET/$PLAN_KEY/plan.txt\` (approvers only)."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  apply:
+    needs: plan
+    if: inputs.action == 'apply' && github.ref == 'refs/heads/main'
+    runs-on: ${{ inputs.environment }}-infra
+    # D21: approval in the environment; identity changes in prod need the sensitive environment.
+    environment: ${{ (inputs.environment == 'prod' && needs.plan.outputs.sensitive == 'true') && 'prod-infra-sensitive' || format('{0}-infra', inputs.environment) }}
+    permissions:
+      contents: read
+      id-token: write
+    concurrency:
+      group: infra-${{ github.repository }}-${{ inputs.environment }}-apply
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Resolve the target account (D19)
+        env:
+          REPO: ${{ github.repository }}
+          TARGET_ENV: ${{ inputs.environment }}
+          PLAN_KEY: ${{ needs.plan.outputs.plan_key }}
+        run: |
+          ACCOUNT=$(jq -r --arg r "$REPO" --arg e "$TARGET_ENV" '.[$r][$e] // empty' <<<"$ACCOUNT_MAP")
+          APP=$(jq -r --arg r "$REPO" '.[$r].app // empty' <<<"$ACCOUNT_MAP")
+          MODEL=$(jq -r --arg r "$REPO" '.[$r].role_model // empty' <<<"$ACCOUNT_MAP")
+          if [ -z "$ACCOUNT" ] || [ -z "$APP" ]; then echo "::error::repository or environment not in the platform map"; exit 1; fi
+          case "$MODEL" in
+            shared) ROLE_NAME="gha-infra-apply-$TARGET_ENV" ;;
+            per_app) ROLE_NAME="gha-infra-apply-$APP-$TARGET_ENV" ;;
+            *) echo "::error::unknown role model in the platform map"; exit 1 ;;
+          esac
+          { echo "ACCOUNT=$ACCOUNT"; echo "APP=$APP"; echo "ROLE_NAME=$ROLE_NAME"; echo "STATE_BUCKET=tfstate-$TARGET_ENV-$ACCOUNT"; echo "TARGET_ENV=$TARGET_ENV"; echo "PLAN_KEY=$PLAN_KEY"; } >> "$GITHUB_ENV"
+          cat > _platform_override.tf <<EOF
+          provider "aws" {
+            allowed_account_ids = ["$ACCOUNT"]
+          }
+          EOF
+          cat > "$RUNNER_TEMP/backend.hcl" <<EOF
+          bucket       = "tfstate-$TARGET_ENV-$ACCOUNT"
+          key          = "$APP/terraform.tfstate"
+          region       = "$AWS_REGION"
+          use_lockfile = true
+          EOF
+
+      - name: "Assume the apply role with OIDC (X06: 3 h)"
+        run: |
+          TOKEN=$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" | jq -r .value)
+          echo "::add-mask::$TOKEN"
+          CREDS=$(aws sts assume-role-with-web-identity --role-arn "arn:aws:iam::$ACCOUNT:role/$ROLE_NAME" \
+            --role-session-name "gh-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" --web-identity-token "$TOKEN" --duration-seconds 10800 \
+            --query Credentials --output json)
+          for k in AccessKeyId SecretAccessKey SessionToken; do echo "::add-mask::$(jq -r .$k <<<"$CREDS")"; done
+          { echo "AWS_ACCESS_KEY_ID=$(jq -r .AccessKeyId <<<"$CREDS")"
+            echo "AWS_SECRET_ACCESS_KEY=$(jq -r .SecretAccessKey <<<"$CREDS")"
+            echo "AWS_SESSION_TOKEN=$(jq -r .SessionToken <<<"$CREDS")"; } >> "$GITHUB_ENV"
+          GOT=$(env AWS_ACCESS_KEY_ID="$(jq -r .AccessKeyId <<<"$CREDS")" AWS_SECRET_ACCESS_KEY="$(jq -r .SecretAccessKey <<<"$CREDS")" \
+            AWS_SESSION_TOKEN="$(jq -r .SessionToken <<<"$CREDS")" aws sts get-caller-identity --query Account --output text)
+          [ "$GOT" = "$ACCOUNT" ] || { echo "::error::credentials are for account $GOT, expected $ACCOUNT"; exit 1; }
+
+      - name: Apply the reviewed plan
+        run: |
+          terraform init -input=false -no-color -backend-config="$RUNNER_TEMP/backend.hcl" > "$RUNNER_TEMP/init.txt" 2>&1 || { tail -5 "$RUNNER_TEMP/init.txt"; exit 1; }
+          aws s3 cp --quiet "s3://$STATE_BUCKET/$PLAN_KEY/plan.bin" plan.bin
+          RC=0
+          terraform apply -input=false -no-color plan.bin > "$RUNNER_TEMP/apply.txt" 2> "$RUNNER_TEMP/apply.err" || RC=$?
+          LOGS="s3://$STATE_BUCKET/$APP/runs/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          aws s3 cp --quiet --sse aws:kms "$RUNNER_TEMP/apply.txt" "$LOGS/apply.txt" || true
+          aws s3 cp --quiet --sse aws:kms "$RUNNER_TEMP/apply.err" "$LOGS/apply.err" || true
+          {
+            echo "### Terraform apply ($TARGET_ENV, account $ACCOUNT)"
+            grep -E '^Apply complete!' "$RUNNER_TEMP/apply.txt" || echo "Apply failed (rc=$RC); details in \`$LOGS/\` (approvers only)."
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$RC"

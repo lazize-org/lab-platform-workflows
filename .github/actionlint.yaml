@@ -1,0 +1,13 @@
+# Labels of the platform runner scale sets (self-hosted, ephemeral JIT runners in the customer account).
+self-hosted-runner:
+  labels:
+    - dev-infra
+    - dev-data
+    - dev-app
+    - prod-infra
+    - prod-data
+    - prod-app
+    - build
+    - build-publish
+    - manifests-check
+    - lab-leak

@@ -1,0 +1,174 @@
+# Reusable container workflow of the platform (D27, D28).
+# build:   runs the application code (tests and compile) with NO credentials, in the build subnet.
+# publish: SBOM with inspector-sbomgen, scan with Amazon Inspector, push by digest, and for the release
+#          channel a signature with AWS Signer plus a signed SBOM attestation (referrer).
+name: container-build
+
+on:
+  workflow_call:
+    outputs:
+      digest:
+        description: Digest of the release image (main only)
+        value: ${{ jobs.publish-release.outputs.digest }}
+
+permissions: {}
+
+env:
+  # Platform map (D19), rendered from platform-config/apps-map.yaml. role_model selects gha-ecr-push-<channel>
+  # (shared) or gha-ecr-push-<channel>-<app> (per_app, R2).
+  APP_MAP: '{"__ORG__/lab-minha-app":{"app":"minha-app","role_model":"__ROLE_MODEL__"},"__ORG__/lab-outra-app":{"app":"outra-app","role_model":"__ROLE_MODEL__"}}'
+  REGISTRY: __ARTIFACTS_ACCOUNT__.dkr.ecr.sa-east-1.amazonaws.com
+  ARTIFACTS_ACCOUNT: "__ARTIFACTS_ACCOUNT__"
+  SIGNING_PROFILE_ARN: __SIGNING_PROFILE_ARN__
+  AWS_REGION: sa-east-1
+  AWS_STS_REGIONAL_ENDPOINTS: regional
+
+jobs:
+  build:
+    runs-on: build
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test and compile (vendored modules, no network)
+        run: |
+          go vet ./...
+          go test ./...
+          CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=$GITHUB_SHA" -o out/app .
+      - name: Build the image (BuildKit rootless, hermetic Dockerfile)
+        run: |
+          # Rootless BuildKit needs a private runtime directory; the runner session does not set one.
+          export XDG_RUNTIME_DIR="$RUNNER_TEMP/xdg-run" BUILDKITD_FLAGS="--oci-worker-no-process-sandbox"
+          install -d -m 0700 "$XDG_RUNTIME_DIR"
+          buildctl-daemonless.sh build --frontend dockerfile.v0 --local context=. --local dockerfile=. \
+            --output "type=docker,name=app:build,dest=$RUNNER_TEMP/image.tar" > "$RUNNER_TEMP/build.log" 2>&1 \
+            || { tail -30 "$RUNNER_TEMP/build.log"; exit 1; }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image
+          path: ${{ runner.temp }}/image.tar
+          retention-days: 1
+
+  publish-pr:
+    needs: build
+    if: github.event_name == 'pull_request'
+    runs-on: build-publish
+    environment: build-pr
+    permissions:
+      contents: read
+      id-token: write
+    concurrency:
+      group: publish-${{ github.repository }}-pr-${{ github.ref }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image
+          path: ${{ runner.temp }}/in
+      - name: Publish to the pr/ channel
+        env:
+          REPO: ${{ github.repository }}
+          CHANNEL: pr
+          ROLE: gha-ecr-push-pr
+        run: |
+          set -euo pipefail
+          APP=$(jq -r --arg r "$REPO" '.[$r].app // empty' <<<"$APP_MAP"); [ -n "$APP" ] || { echo "::error::not in the platform map"; exit 1; }
+          MODEL=$(jq -r --arg r "$REPO" '.[$r].role_model // empty' <<<"$APP_MAP")
+          case "$MODEL" in
+            shared) ;;
+            per_app) ROLE="$ROLE-$APP" ;;
+            *) echo "::error::unknown role model in the platform map"; exit 1 ;;
+          esac
+          TOKEN=$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" | jq -r .value)
+          echo "::add-mask::$TOKEN"
+          CREDS=$(aws sts assume-role-with-web-identity --role-arn "arn:aws:iam::$ARTIFACTS_ACCOUNT:role/$ROLE" \
+            --role-session-name "gh-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" --web-identity-token "$TOKEN" --query Credentials --output json)
+          for k in AccessKeyId SecretAccessKey SessionToken; do echo "::add-mask::$(jq -r .$k <<<"$CREDS")"; done
+          export AWS_ACCESS_KEY_ID=$(jq -r .AccessKeyId <<<"$CREDS") AWS_SECRET_ACCESS_KEY=$(jq -r .SecretAccessKey <<<"$CREDS") AWS_SESSION_TOKEN=$(jq -r .SessionToken <<<"$CREDS")
+          IMG="$RUNNER_TEMP/in/image.tar"
+          inspector-sbomgen container -i "$IMG" --skip-cloud-metadata -o "$RUNNER_TEMP/sbom.json" > /dev/null
+          aws inspector-scan scan-sbom --sbom "file://$RUNNER_TEMP/sbom.json" --output-format CYCLONE_DX_1_5 > "$RUNNER_TEMP/scan.json"
+          CRIT=$(jq '[.sbom.vulnerabilities[]?.ratings[]? | select(.severity=="critical" or .severity=="high")] | length' "$RUNNER_TEMP/scan.json")
+          TOTAL=$(jq '[.sbom.vulnerabilities[]?] | length' "$RUNNER_TEMP/scan.json")
+          aws ecr get-login-password | crane auth login "$REGISTRY" -u AWS --password-stdin > /dev/null
+          crane push "$IMG" "$REGISTRY/$CHANNEL/$APP:$GITHUB_SHA-$GITHUB_RUN_ATTEMPT" > /dev/null
+          DIGEST=$(crane digest "$REGISTRY/$CHANNEL/$APP:$GITHUB_SHA-$GITHUB_RUN_ATTEMPT")
+          { echo "### Published $CHANNEL/$APP@$DIGEST"; echo "Inspector: $TOTAL findings, $CRIT critical or high."; } >> "$GITHUB_STEP_SUMMARY"
+
+  publish-release:
+    needs: build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: build-publish
+    environment: build-release
+    permissions:
+      contents: read
+      id-token: write
+    concurrency:
+      group: publish-${{ github.repository }}-release
+      cancel-in-progress: false
+    outputs:
+      digest: ${{ steps.publish.outputs.digest }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image
+          path: ${{ runner.temp }}/in
+      - name: Scan, publish, sign and attest
+        id: publish
+        env:
+          REPO: ${{ github.repository }}
+          CHANNEL: release
+          ROLE: gha-ecr-push-release
+        run: |
+          set -euo pipefail
+          APP=$(jq -r --arg r "$REPO" '.[$r].app // empty' <<<"$APP_MAP"); [ -n "$APP" ] || { echo "::error::not in the platform map"; exit 1; }
+          MODEL=$(jq -r --arg r "$REPO" '.[$r].role_model // empty' <<<"$APP_MAP")
+          case "$MODEL" in
+            shared) ;;
+            per_app) ROLE="$ROLE-$APP" ;;
+            *) echo "::error::unknown role model in the platform map"; exit 1 ;;
+          esac
+          TOKEN=$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" | jq -r .value)
+          echo "::add-mask::$TOKEN"
+          CREDS=$(aws sts assume-role-with-web-identity --role-arn "arn:aws:iam::$ARTIFACTS_ACCOUNT:role/$ROLE" \
+            --role-session-name "gh-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" --web-identity-token "$TOKEN" --query Credentials --output json)
+          for k in AccessKeyId SecretAccessKey SessionToken; do echo "::add-mask::$(jq -r .$k <<<"$CREDS")"; done
+          export AWS_ACCESS_KEY_ID=$(jq -r .AccessKeyId <<<"$CREDS") AWS_SECRET_ACCESS_KEY=$(jq -r .SecretAccessKey <<<"$CREDS") AWS_SESSION_TOKEN=$(jq -r .SessionToken <<<"$CREDS")
+          IMG="$RUNNER_TEMP/in/image.tar"
+
+          # SBOM and vulnerability gate (Amazon Inspector).
+          inspector-sbomgen container -i "$IMG" --skip-cloud-metadata -o "$RUNNER_TEMP/sbom.json" > /dev/null
+          aws inspector-scan scan-sbom --sbom "file://$RUNNER_TEMP/sbom.json" --output-format CYCLONE_DX_1_5 > "$RUNNER_TEMP/scan.json"
+          CRIT=$(jq '[.sbom.vulnerabilities[]?.ratings[]? | select(.severity=="critical" or .severity=="high")] | length' "$RUNNER_TEMP/scan.json")
+          TOTAL=$(jq '[.sbom.vulnerabilities[]?] | length' "$RUNNER_TEMP/scan.json")
+          if [ "$CRIT" -gt 0 ]; then echo "::error::$CRIT critical or high findings; not published"; exit 1; fi
+
+          # Push by digest (immutable tags).
+          PASS=$(aws ecr get-login-password)
+          echo "::add-mask::$PASS"
+          crane auth login "$REGISTRY" -u AWS -p "$PASS" > /dev/null
+          crane push "$IMG" "$REGISTRY/$CHANNEL/$APP:$GITHUB_SHA-$GITHUB_RUN_ATTEMPT" > /dev/null
+          DIGEST=$(crane digest "$REGISTRY/$CHANNEL/$APP:$GITHUB_SHA-$GITHUB_RUN_ATTEMPT")
+          REF="$REGISTRY/$CHANNEL/$APP@$DIGEST"
+
+          # Signature with AWS Signer (Notation plugin installed on the platform AMI).
+          export XDG_CONFIG_HOME="$RUNNER_TEMP/xdg" NOTATION_USERNAME=AWS NOTATION_PASSWORD="$PASS"
+          PLUGDIR="$XDG_CONFIG_HOME/notation/plugins/com.amazonaws.signer.notation.plugin"
+          mkdir -p "$PLUGDIR" && cp /opt/tools/notation-plugin/notation-com.amazonaws.signer.notation.plugin "$PLUGDIR/"
+          notation sign --plugin com.amazonaws.signer.notation.plugin --id "$SIGNING_PROFILE_ARN" "$REF" > /dev/null
+
+          # SBOM attestation: the SBOM is attached as an OCI referrer of the image and signed by the same profile.
+          oras login "$REGISTRY" -u AWS --password-stdin <<<"$PASS" > /dev/null
+          SBOM_DIGEST=$(cd "$RUNNER_TEMP" && oras attach --artifact-type application/vnd.cyclonedx+json --format go-template='{{.digest}}' \
+            "$REF" sbom.json:application/vnd.cyclonedx+json)
+          notation sign --plugin com.amazonaws.signer.notation.plugin --id "$SIGNING_PROFILE_ARN" "$REGISTRY/$CHANNEL/$APP@$SBOM_DIGEST" > /dev/null
+
+          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Published $CHANNEL/$APP@$DIGEST"
+            echo "- Inspector: $TOTAL findings, $CRIT critical or high"
+            echo "- Signed by \`$SIGNING_PROFILE_ARN\`"
+            echo "- SBOM attestation \`$SBOM_DIGEST\` (signed)"
+          } >> "$GITHUB_STEP_SUMMARY"
